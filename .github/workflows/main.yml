@@ -1,0 +1,244 @@
+name: Build Meal Diary APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Create package.json
+        run: |
+          npm init -y
+          npm install @capacitor/core @capacitor/cli @capacitor/android
+
+      - name: Prepare Meal Diary
+        run: |
+          mkdir -p www
+          cp MealDiary-5.html www/index.html
+
+      - name: Create Capacitor configuration
+        run: |
+          cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "com.varun.mealdiary",
+            "appName": "Meal Diary",
+            "webDir": "www"
+          }
+          EOF
+          npx cap add android
+          npx cap sync android
+
+      # Preserve the camera permission needed by the live QR scanner.
+      - name: Add Android camera permission
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          if not manifest.exists():
+              raise SystemExit("AndroidManifest.xml was not generated.")
+
+          content = manifest.read_text(encoding="utf-8")
+          permission = '    <uses-permission android:name="android.permission.CAMERA" />'
+          if "android.permission.CAMERA" not in content:
+              marker = "<application"
+              if marker not in content:
+                  raise SystemExit("Could not find the application tag.")
+              content = content.replace(marker, permission + "\n\n    " + marker, 1)
+              manifest.write_text(content, encoding="utf-8")
+
+          if "android.permission.CAMERA" not in manifest.read_text(encoding="utf-8"):
+              raise SystemExit("Camera permission verification failed.")
+          print("Verified: CAMERA permission is present in the source manifest.")
+          PY
+
+      - name: Fix Kotlin dependency conflicts
+        run: |
+          cat >> android/build.gradle <<'GRADLE'
+
+          subprojects {
+              configurations.configureEach {
+                  resolutionStrategy.eachDependency { details ->
+                      if (details.requested.group == "org.jetbrains.kotlin") {
+                          details.useVersion "1.8.22"
+                      }
+                  }
+              }
+          }
+          GRADLE
+
+      # Keep the existing backup bridge and add a native UPI intent launcher.
+      - name: Install native backup and UPI bridge
+        run: |
+          mkdir -p android/app/src/main/java/com/varun/mealdiary
+
+          cat > android/app/src/main/java/com/varun/mealdiary/MainActivity.java <<'JAVA'
+          package com.varun.mealdiary;
+
+          import android.content.ContentValues;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.webkit.JavascriptInterface;
+          import android.widget.Toast;
+          import com.getcapacitor.BridgeActivity;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.OutputStream;
+
+          public class MainActivity extends BridgeActivity {
+            @Override
+            public void onCreate(Bundle savedInstanceState) {
+              super.onCreate(savedInstanceState);
+              getBridge().getWebView().addJavascriptInterface(
+                new MealDiaryNativeBridge(), "MealDiaryNative");
+            }
+
+            private class MealDiaryNativeBridge {
+              @JavascriptInterface
+              public boolean saveBackup(String filename, String base64Data) {
+                OutputStream output = null;
+                try {
+                  byte[] data = Base64.decode(base64Data, Base64.DEFAULT);
+                  String safeName = filename == null
+                    ? "meal-diary-backup.json"
+                    : filename.replaceAll("[^A-Za-z0-9._-]", "_");
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
+                    values.put(MediaStore.MediaColumns.MIME_TYPE, "application/json");
+                    values.put(MediaStore.MediaColumns.RELATIVE_PATH,
+                      Environment.DIRECTORY_DOWNLOADS + "/mealdiaryrevo/");
+
+                    Uri uri = getContentResolver().insert(
+                      MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (uri == null) return false;
+
+                    output = getContentResolver().openOutputStream(uri);
+                    if (output == null) return false;
+                    output.write(data);
+                    output.flush();
+                    output.close();
+                    return true;
+                  }
+
+                  File dir = new File(
+                    Environment.getExternalStoragePublicDirectory(
+                      Environment.DIRECTORY_DOWNLOADS), "mealdiaryrevo");
+
+                  if (!dir.exists() && !dir.mkdirs()) return false;
+
+                  File file = new File(dir, safeName);
+                  output = new FileOutputStream(file);
+                  output.write(data);
+                  output.flush();
+                  output.close();
+                  return true;
+                } catch (Exception e) {
+                  try {
+                    if (output != null) output.close();
+                  } catch (Exception ignored) {}
+                  return false;
+                }
+              }
+
+              @JavascriptInterface
+              public void launchUpiPayment(String paymentUri) {
+                if (paymentUri == null || paymentUri.trim().isEmpty()) {
+                  showUpiError("Invalid UPI payment request.");
+                  return;
+                }
+
+                final Uri uri;
+                try {
+                  uri = Uri.parse(paymentUri);
+                  if (!"upi".equalsIgnoreCase(uri.getScheme()) ||
+                      !"pay".equalsIgnoreCase(uri.getHost()) ||
+                      uri.getQueryParameter("pa") == null ||
+                      uri.getQueryParameter("pa").trim().isEmpty()) {
+                    showUpiError("This is not a valid UPI payment request.");
+                    return;
+                  }
+                } catch (Exception e) {
+                  showUpiError("Could not read the UPI payment request.");
+                  return;
+                }
+
+                runOnUiThread(() -> {
+                  try {
+                    Intent upiIntent = new Intent(Intent.ACTION_VIEW, uri);
+                    upiIntent.addCategory(Intent.CATEGORY_BROWSABLE);
+                    Intent chooser = Intent.createChooser(upiIntent, "Choose UPI app");
+                    startActivity(chooser);
+                  } catch (Exception e) {
+                    Toast.makeText(MainActivity.this,
+                      "No compatible UPI app was found.", Toast.LENGTH_LONG).show();
+                  }
+                });
+              }
+
+              private void showUpiError(String message) {
+                runOnUiThread(() ->
+                  Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show());
+              }
+            }
+          }
+          JAVA
+
+      - name: Build debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      # Verify camera permission in the compiled APK.
+      - name: Verify camera permission in APK
+        run: |
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK" ]; then
+            echo "APK was not generated."
+            exit 1
+          fi
+
+          AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)"
+          if [ -z "$AAPT" ]; then
+            echo "Android build-tools aapt was not found."
+            exit 1
+          fi
+
+          "$AAPT" dump permissions "$APK" | tee /tmp/apk-permissions.txt
+          if ! grep -q "android.permission.CAMERA" /tmp/apk-permissions.txt; then
+            echo "ERROR: The compiled APK does not declare CAMERA permission."
+            exit 1
+          fi
+          echo "SUCCESS: Compiled APK declares CAMERA permission."
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: meal-diary-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
